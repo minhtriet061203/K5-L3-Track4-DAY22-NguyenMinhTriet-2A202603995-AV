@@ -107,8 +107,33 @@ def dbscan(xyz, mask, eps=0.5, min_pts=4, min_cluster=5):
     fewer than ``min_cluster`` points. Neighbour search: ``Grid2D(xs, ys, cell=eps)`` and
     ``radius_padded(eps)`` (see nn.py), or ``scipy.spatial.cKDTree.query_ball_point``.
     """
-    # TODO 3: write your code here (see README).
-    raise NotImplementedError("TODO 3")
+    p = np.asarray(xyz, np.float32).reshape(-1, 3).astype(np.float64)
+    n = len(p)
+    label = np.full(n, -1, np.int64)
+    sel = np.nonzero(np.asarray(mask, bool))[0]          # chỉ số điểm được xét
+    if not len(sel):
+        return _finalize(label, min_cluster)
+    from scipy.spatial import cKDTree
+    q = p[sel, :2]                                        # BEV: chỉ (x, y)
+    nb = cKDTree(q).query_ball_point(q, eps)              # láng giềng (kể cả chính nó)
+    core = np.array([len(v) >= min_pts for v in nb])
+    lab = np.full(len(sel), -1, np.int64)
+    c = 0
+    for i in range(len(sel)):                             # duyệt theo thứ tự chỉ số
+        if not core[i] or lab[i] >= 0:
+            continue
+        lab[i] = c
+        queue = [i]
+        while queue:                                      # loang BFS qua điểm lõi
+            j = queue.pop(0)
+            for k in nb[j]:
+                if lab[k] < 0:
+                    lab[k] = c                            # điểm biên hoặc lõi
+                    if core[k]:
+                        queue.append(k)                   # chỉ điểm lõi mới loang tiếp
+        c += 1
+    label[sel] = lab
+    return _finalize(label, min_cluster)
 
 
 def fit_lshape(xs, ys, step=math.pi / 180, criterion="closeness", d0=0.01):
@@ -126,8 +151,33 @@ def fit_lshape(xs, ys, step=math.pi / 180, criterion="closeness", d0=0.01):
     Returns:
         ``{x, y, len, wid, yaw, score}`` (floats).
     """
-    # TODO 4: write your code here (see README).
-    raise NotImplementedError("TODO 4")
+    xs = np.asarray(xs, float)
+    ys = np.asarray(ys, float)
+    n = int(round((math.pi / 2) / step))
+    best_score, best = -math.inf, None
+    for k in range(n):
+        th = k * step
+        c, s = math.cos(th), math.sin(th)
+        c1 = c * xs + s * ys                              # chiếu lên e1
+        c2 = -s * xs + c * ys                             # chiếu lên e2
+        if criterion == "area":                           # (bonus B) diện tích nhỏ nhất
+            score = -float((c1.max() - c1.min()) * (c2.max() - c2.min()))
+        else:                                             # closeness
+            d1 = np.minimum(c1.max() - c1, c1 - c1.min())
+            d2 = np.minimum(c2.max() - c2, c2 - c2.min())
+            score = float(np.sum(1.0 / np.maximum(np.minimum(d1, d2), d0)))
+        if score > best_score:                            # ">" -> giữ theta ĐẦU TIÊN
+            best_score, best = score, (th, c1.min(), c1.max(), c2.min(), c2.max())
+    th, a1, b1, a2, b2 = best
+    c, s = math.cos(th), math.sin(th)
+    m1, m2 = (a1 + b1) / 2, (a2 + b2) / 2
+    x, y = c * m1 - s * m2, s * m1 + c * m2               # tâm, quay ngược về x, y
+    L, W, yaw = b1 - a1, b2 - a2, th
+    if W > L:                                             # len luôn là cạnh dài
+        L, W, yaw = W, L, yaw + math.pi / 2
+    if yaw > math.pi / 2:
+        yaw -= math.pi
+    return {"x": float(x), "y": float(y), "len": float(L), "wid": float(W), "yaw": float(yaw), "score": float(best_score)}
 
 
 def fit_aabb(xs, ys):
@@ -159,8 +209,30 @@ def _clip(subject, clip):
     intersection point whenever a polygon edge crosses the clip edge. Returns the list of
     vertices of the intersection (may be empty).
     """
-    # TODO 5: write your code here (see README).
-    raise NotImplementedError("TODO 5")
+    def cross(a, b, p):                                   # >= 0: p bên trái cạnh a->b
+        return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+
+    def inter(p, q, a, b):                                # giao đoạn p-q với đường a-b
+        cp, cq = cross(a, b, p), cross(a, b, q)
+        t = cp / (cp - cq)
+        return (p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]))
+
+    out = list(subject)
+    for i in range(len(clip)):
+        if not out:
+            break
+        a, b = clip[i], clip[(i + 1) % len(clip)]
+        inp, out = out, []
+        for j in range(len(inp)):
+            p, q = inp[j - 1], inp[j]                     # cạnh p -> q
+            p_in, q_in = cross(a, b, p) >= 0, cross(a, b, q) >= 0
+            if q_in:
+                if not p_in:
+                    out.append(inter(p, q, a, b))
+                out.append(q)
+            elif p_in:
+                out.append(inter(p, q, a, b))
+    return out
 
 
 def iou_bev(a, b) -> float:
@@ -170,8 +242,21 @@ def iou_bev(a, b) -> float:
     shoelace formula (0 if fewer than 3 vertices); ``IoU = inter / (area_a + area_b - inter)``.
     Optional speed-up: return 0 early when the centres are far apart.
     """
-    # TODO 5: write your code here (see README).
-    raise NotImplementedError("TODO 5")
+    ra = math.hypot(a["len"], a["wid"]) / 2
+    rb = math.hypot(b["len"], b["wid"]) / 2
+    if math.hypot(a["x"] - b["x"], a["y"] - b["y"]) > ra + rb:
+        return 0.0                                        # hai hình tròn bao không chạm
+    poly = _clip(bev_corners(a), bev_corners(b))
+    if len(poly) < 3:
+        return 0.0
+    inter = 0.0                                           # công thức shoelace
+    for i in range(len(poly)):
+        x1, y1 = poly[i - 1]
+        x2, y2 = poly[i]
+        inter += x1 * y2 - x2 * y1
+    inter = abs(inter) / 2
+    union = a["len"] * a["wid"] + b["len"] * b["wid"] - inter
+    return float(inter / union) if union > 0 else 0.0
 
 
 def points_in_box(xyz, b, margin=0.0):
@@ -293,8 +378,33 @@ def evaluate_detections(dets, gts, max_dist=2.0, min_iou=0.0, max_range=math.inf
     Returns:
         ``{"tp", "fp", "fn", "precision", "recall", "mean_iou"}``.
     """
-    # TODO 6: write your code here (see README).
-    raise NotImplementedError("TODO 6")
+    D = [i for i, d in enumerate(dets) if math.hypot(d["x"], d["y"]) <= max_range]
+    G = [j for j, g in enumerate(gts) if math.hypot(g["x"], g["y"]) <= max_range]
+    cost = []
+    for i in D:
+        row = []
+        for j in G:
+            d = math.hypot(dets[i]["x"] - gts[j]["x"], dets[i]["y"] - gts[j]["y"])
+            if d > max_dist or (min_iou > 0 and iou_bev(dets[i], gts[j]) < min_iou):
+                d = math.inf                              # cặp bị cấm
+            row.append(d)
+        cost.append(row)
+    pairs = hungarian(cost)["pairs"] if D and G else []
+    tp, used_d, used_g = [], set(), set()
+    for r, c in pairs:
+        if not math.isfinite(cost[r][c]):
+            continue
+        i, j = D[r], G[c]                                 # về chỉ số danh sách GỐC
+        tp.append({"det": i, "gt": j, "iou": iou_bev(dets[i], gts[j]), "dist": cost[r][c]})
+        used_d.add(i)
+        used_g.add(j)
+    fp = [i for i in D if i not in used_d]
+    fn = [j for j in G if j not in used_g]
+    n_tp = len(tp)
+    precision = n_tp / (n_tp + len(fp)) if (n_tp + len(fp)) else 0.0
+    recall = n_tp / (n_tp + len(fn)) if (n_tp + len(fn)) else 0.0
+    mean_iou = sum(m["iou"] for m in tp) / n_tp if n_tp else 0.0
+    return {"tp": tp, "fp": fp, "fn": fn, "precision": precision, "recall": recall, "mean_iou": mean_iou}
 
 
 def visible_labels(xyz, labels, min_points=5):

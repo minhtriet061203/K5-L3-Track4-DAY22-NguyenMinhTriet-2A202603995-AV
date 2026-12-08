@@ -108,8 +108,56 @@ def ransac_ground(xyz, iters: int = 100, dist: float = 0.15, seed=1, max_range: 
     Returns:
         dict ``{normal [a, b, c], d, inliers (count of best RANSAC plane), candidates (m), height (n,) float32}``.
     """
-    # TODO 2: write your code here (see README).
-    raise NotImplementedError("TODO 2")
+    pd = np.asarray(xyz, dtype=np.float32).reshape(-1, 3).astype(np.float64)
+
+    # 1. Ứng viên: trong bán kính max_range, lấy thưa theo stride
+    near = np.nonzero(pd[:, 0] ** 2 + pd[:, 1] ** 2 <= max_range * max_range)[0]
+    stride = max(1, len(near) // sample)
+    cand = pd[near[::stride]]
+    m = len(cand)
+
+    # 2. RANSAC: 3 điểm -> mặt phẳng, đếm inlier, giữ mặt phẳng tốt nhất
+    rng = np.random.default_rng(seed)
+    best, best_count = None, -1
+    if m >= 3:
+        for _ in range(iters):
+            i = rng.choice(m, 3, replace=False)
+            p0, p1, p2 = cand[i]
+            nrm = np.cross(p1 - p0, p2 - p0)
+            L = np.linalg.norm(nrm)
+            if L < 1e-9:
+                continue  # 3 điểm thẳng hàng
+            nrm = nrm / L
+            if nrm[2] < 0:
+                nrm = -nrm
+            if nrm[2] < min_normal_z:
+                continue  # quá dốc, không phải mặt đường
+            d = -float(nrm @ p0)
+            cnt = int(np.count_nonzero(np.abs(cand @ nrm + d) <= dist))
+            if cnt > best_count:
+                best_count, best = cnt, (float(nrm[0]), float(nrm[1]), float(nrm[2]), d)
+
+    # 3. Không tìm được: mặt phẳng ngang ở phân vị 5% của z
+    if best is None:
+        z0 = float(np.percentile(cand[:, 2], 5)) if m else 0.0
+        best, best_count = (0.0, 0.0, 1.0, -z0), 0
+    a, b, c, d = best
+
+    # 4. Khớp lại bằng bình phương tối thiểu z = p x + q y + r trên inlier
+    if m >= 3:
+        inl = np.abs(cand @ np.array([a, b, c]) + d) <= dist
+        if np.count_nonzero(inl) >= 3:
+            P = cand[inl]
+            A = np.c_[P[:, 0], P[:, 1], np.ones(len(P))]
+            (pp, qq, rr), *_ = np.linalg.lstsq(A, P[:, 2], rcond=None)
+            L = math.sqrt(pp * pp + qq * qq + 1)
+            if 1 / L >= min_normal_z:
+                a, b, c, d = -pp / L, -qq / L, 1 / L, -rr / L
+
+    # 5. Độ cao có dấu của MỌI điểm so với mặt phẳng
+    height = (a * pd[:, 0] + b * pd[:, 1] + c * pd[:, 2] + d).astype(np.float32)
+    return {"normal": [float(a), float(b), float(c)], "d": float(d), "inliers": int(best_count),
+            "candidates": int(m), "height": height}
 
 
 def plane_z(g, x, y):
